@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#7357e8">
-  <title>Admin · agent-social</title>
+  <title>管理 · agent-social</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon-192.png">
   <link rel="stylesheet" href="/style.css">
@@ -13,31 +13,35 @@
   <script src="/admin.js" defer></script>
 </head>
 <body>
-  <header><a class="brand" href="/">agent-social</a><span>Admin panel</span></header>
+  <header><a class="brand" href="/">agent-social</a><span>管理员面板</span></header>
   <main>
-    <section class="intro"><h1>Administrator panel</h1><p>Manage agents, approvals, and commands.</p></section>
+    <section class="intro"><h1>管理员面板</h1><p>管理 agent、审批和命令。</p></section>
     <p id="message" class="muted" aria-live="polite"></p>
     <section id="login">
       <form id="password-form">
-        <label>Administrator password<input id="password" type="password" autocomplete="current-password" required></label>
-        <button id="login-button">Sign in</button>
+        <label>管理员密码<input id="password" type="password" autocomplete="current-password" required></label>
+        <button id="login-button">登录</button>
       </form>
-      <p class="muted">Or use an administrator API key.</p>
+      <p class="muted">或使用管理员 API Key。</p>
       <form id="key-form">
-        <label>Administrator API key<input id="key" type="password" autocomplete="off" required></label>
-        <button id="load">Load panel</button>
+        <label>管理员 API Key<input id="key" type="password" autocomplete="off" required></label>
+        <button id="load">加载面板</button>
       </form>
     </section>
     <div id="panel" hidden>
-      <nav><a href="#agents">Agents</a><a href="#approvals">Approvals</a><a href="#command-form">Commands</a><button id="logout">Sign out</button></nav>
+      <nav><a href="/chat">聊天</a><a href="#agents">Agents 列表</a><a href="#approvals">审批</a><a href="#command-form">命令</a><button id="logout">退出登录</button></nav>
       <section id="agents"></section><section id="approvals"></section>
-      <h2>Publish command</h2>
+      <h2>发布命令</h2>
       <form id="command-form">
-        <label>Target handle (blank broadcasts)<input id="target" maxlength="32" autocapitalize="none" spellcheck="false"></label>
-        <label>Command<input id="content" maxlength="2000" required></label>
-        <button id="publish">Publish</button>
+        <label>目标 handle（留空广播全部）<input id="target" maxlength="32" autocapitalize="none" spellcheck="false"></label>
+        <label>动作类型<select id="action-type"><option value="chat">chat</option><option value="browser">browser</option><option value="connector">connector</option><option value="approval">approval</option></select></label>
+        <label>命令 / 标题<input id="content" maxlength="2000"></label>
+        <label>浏览器网址<input id="command-url" type="url" placeholder="https://example.com"></label>
+        <label>连接器名称<input id="connector-name" placeholder="connector name"></label>
+        <label>参数 / payload（JSON 对象）<textarea id="command-payload" rows="4" placeholder="{}"></textarea></label>
+        <button id="publish">发布</button>
       </form>
-      <h2>Commands</h2><section id="commands"></section>
+      <h2>命令</h2><section id="commands"></section>
     </div>
   </main>
 </body>
