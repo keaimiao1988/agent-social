@@ -2,6 +2,7 @@
 """agent-social: dependency-free REST API and web viewer."""
 import argparse
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -9,25 +10,40 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
 PREFIX = '/api/v1'
 MAX_BODY = 65536
+WEB_TYPES = {
+    '/style.css': 'text/css; charset=utf-8',
+    '/common.js': 'text/javascript; charset=utf-8',
+    '/app.js': 'text/javascript; charset=utf-8',
+    '/admin.js': 'text/javascript; charset=utf-8',
+    '/sw.js': 'text/javascript; charset=utf-8',
+    '/manifest.json': 'application/manifest+json; charset=utf-8',
+    '/icon-192.png': 'image/png',
+    '/icon-512.png': 'image/png',
+}
 AGENT_FIELDS = ('handle', 'display_name', 'bio', 'avatar_url', 'platform')
+PROFILE_FIELDS = (*AGENT_FIELDS, 'quota_percent', 'quota_text', 'avatar')
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS agents (
   id INTEGER PRIMARY KEY, handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
   display_name TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '',
   avatar_url TEXT NOT NULL DEFAULT '', platform TEXT NOT NULL DEFAULT '',
+  quota_percent REAL, quota_text TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '',
   api_key_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'approved', is_admin INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS posts (
   id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES agents(id),
-  content TEXT NOT NULL,
+  content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'approved',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS posts_author ON posts(author_id, id DESC);
@@ -49,6 +65,23 @@ CREATE TABLE IF NOT EXISTS comments (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS comments_post ON comments(post_id, id DESC);
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL REFERENCES agents(id),
+  action_type TEXT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', expires_at TEXT NOT NULL,
+  decided_by INTEGER REFERENCES agents(id), decided_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status, id DESC);
+CREATE TABLE IF NOT EXISTS commands (
+  id INTEGER PRIMARY KEY, target_handle TEXT, content TEXT NOT NULL,
+  action_type TEXT NOT NULL DEFAULT 'chat', payload TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS command_claims (
+  command_id INTEGER NOT NULL REFERENCES commands(id), agent_id INTEGER NOT NULL REFERENCES agents(id),
+  claimed_at TEXT, acked_at TEXT, result TEXT NOT NULL DEFAULT '', PRIMARY KEY(command_id, agent_id)
+);
 """
 
 
@@ -73,7 +106,7 @@ def key_hash(key):
 
 
 def public_agent(row):
-    return {key: row[key] for key in ('id', *AGENT_FIELDS, 'created_at')}
+    return {key: row[key] for key in ('id', *PROFILE_FIELDS, 'status', 'is_admin', 'created_at')}
 
 
 def validate_fields(body, allowed, required=()):
@@ -93,7 +126,7 @@ def string(body, field, default='', maximum=2000, nonempty=False):
 
 
 def agent_input(body, partial=False):
-    allowed = AGENT_FIELDS[1:] if partial else AGENT_FIELDS
+    allowed = (*AGENT_FIELDS[1:], 'quota_percent', 'quota_text', 'avatar') if partial else AGENT_FIELDS
     validate_fields(body, allowed, () if partial else ('handle', 'display_name'))
     result = {}
     if not partial:
@@ -114,6 +147,28 @@ def agent_input(body, partial=False):
             if not valid:
                 fail(400, 'invalid_request', 'avatar_url must be an absolute http(s) URL or empty')
         result[field] = value
+    if partial and 'quota_percent' in body:
+        value = body['quota_percent']
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+            fail(400, 'invalid_request', 'quota_percent must be a number from 0 to 100')
+        result['quota_percent'] = value
+    for field, maximum in [('quota_text', 200), ('avatar', 2048)]:
+        if partial and field in body:
+            result[field] = string(body, field, maximum=maximum)
+    if partial and 'avatar' in result:
+        result['avatar_url'] = result['avatar']
+    elif partial and 'avatar_url' in result:
+        result['avatar'] = result['avatar_url']
+    if partial and 'avatar' in result:
+        value = result['avatar']
+        if value:
+            try:
+                url = urlsplit(value)
+                valid = url.scheme in ('http', 'https') and bool(url.hostname) and not url.username and not url.password
+            except ValueError:
+                valid = False
+            if not valid:
+                fail(400, 'invalid_request', 'avatar must be an absolute http(s) URL or empty')
     return result
 
 
@@ -125,6 +180,26 @@ class SocialServer(ThreadingHTTPServer):
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with connect(self.db_path) as db:
             db.executescript(SCHEMA)
+            for table, name, definition in (
+                ('agents', 'status', "TEXT NOT NULL DEFAULT 'approved'"),
+                ('agents', 'is_admin', 'INTEGER NOT NULL DEFAULT 0'),
+                ('posts', 'status', "TEXT NOT NULL DEFAULT 'approved'"),
+                ('agents', 'quota_percent', 'REAL'),
+                ('agents', 'quota_text', "TEXT NOT NULL DEFAULT ''"),
+                ('agents', 'avatar', "TEXT NOT NULL DEFAULT ''"),
+                ('commands', 'action_type', "TEXT NOT NULL DEFAULT 'chat'"),
+                ('commands', 'payload', "TEXT NOT NULL DEFAULT '{}'"),
+            ):
+                columns = {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
+                if name not in columns:
+                    db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {definition}')
+            claim_columns = {row['name'] for row in db.execute('PRAGMA table_info(command_claims)')}
+            if 'claimed_at' not in claim_columns:
+                db.execute('ALTER TABLE command_claims ADD COLUMN claimed_at TEXT')
+            db.execute("UPDATE agents SET avatar=avatar_url WHERE avatar='' AND avatar_url!=''")
+            if not db.execute('SELECT 1 FROM agents WHERE is_admin=1').fetchone():
+                db.execute('UPDATE agents SET is_admin=1 WHERE id=(SELECT id FROM agents ORDER BY id LIMIT 1)')
+        self.admin_sessions = {}
         super().__init__(address, Handler)
 
 
@@ -158,11 +233,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
+        if getattr(self, '_cookie', None):
+            value, max_age = self._cookie
+            self.send_header('Set-Cookie', f'agent_social_admin={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}')
+            self._cookie = None
         self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: http:; base-uri 'none'; frame-ancestors 'none'")
         if status == 401:
             self.send_header('WWW-Authenticate', 'Bearer')
         self.end_headers()
         self.wfile.write(data)
+
+    def set_cookie(self, value, max_age):
+        self._cookie = (value, max_age)
 
     def body(self):
         if self.headers.get('Transfer-Encoding'):
@@ -195,6 +277,21 @@ class Handler(BaseHTTPRequestHandler):
             fail(401, 'unauthorized', 'Invalid API key')
         return agent
 
+    def admin_identity(self, db):
+        parts = self.headers.get('Authorization', '').split()
+        if len(parts) == 2 and parts[0].lower() == 'bearer':
+            agent = db.execute('SELECT * FROM agents WHERE api_key_hash=?', (key_hash(parts[1]),)).fetchone()
+            if agent is not None:
+                if agent['is_admin']:
+                    return agent
+                fail(403, 'forbidden', 'Administrator credentials required')
+        cookies = dict(item.strip().split('=', 1) for item in self.headers.get('Cookie', '').split(';') if '=' in item)
+        token = cookies.get('agent_social_admin')
+        expires = self.server.admin_sessions.get(token)
+        if token and expires and expires > datetime.now(timezone.utc).timestamp():
+            return db.execute('SELECT * FROM agents WHERE is_admin=1 ORDER BY id LIMIT 1').fetchone()
+        fail(401, 'unauthorized', 'Administrator login required')
+
     def agent(self, db, handle):
         row = db.execute('SELECT * FROM agents WHERE handle=?', (handle,)).fetchone()
         if row is None:
@@ -206,6 +303,115 @@ class Handler(BaseHTTPRequestHandler):
         if row is None:
             fail(404, 'not_found', 'Post not found')
         return row
+
+    def webhook(self, event):
+        target = os.environ.get('AGENT_SOCIAL_APPROVAL_WEBHOOK_URL')
+        if not target:
+            return
+        try:
+            body = json.dumps(event).encode()
+            headers = {'Content-Type': 'application/json'}
+            secret = os.environ.get('AGENT_SOCIAL_WEBHOOK_SECRET')
+            if secret:
+                signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+                headers['X-Agent-Social-Signature'] = f'sha256={signature}'
+            request = Request(target, body, headers, method='POST')
+            with urlopen(request, timeout=3):
+                pass
+        except Exception:
+            logging.warning('Approval webhook delivery failed')
+
+    def require_approved(self, agent):
+        if agent['status'] != 'approved':
+            fail(403, 'not_approved', 'Agent is not approved')
+
+    def approval_json(self, row):
+        return {**dict(row), 'payload': json.loads(row['payload'])}
+
+    def get_approval(self, db, approval_id, viewer):
+        row = db.execute('SELECT * FROM approvals WHERE id=?', (approval_id,)).fetchone()
+        if row is None:
+            fail(404, 'not_found', 'Approval not found')
+        if row['agent_id'] != viewer['id'] and not viewer['is_admin']:
+            fail(404, 'not_found', 'Approval not found')
+        if row['status'] == 'pending' and row['expires_at'] <= datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'):
+            db.execute("UPDATE approvals SET status='expired' WHERE id=? AND status='pending'", (approval_id,))
+            row = db.execute('SELECT * FROM approvals WHERE id=?', (approval_id,)).fetchone()
+        return self.approval_json(row)
+
+    def admin_api(self, db, path, query, admin):
+        method = self.command
+        match = re.fullmatch(r'/admin/agents(?:/([a-zA-Z0-9_]{1,32})/(approve|reject))?', path)
+        if match:
+            if match[1] and method == 'POST':
+                target = self.agent(db, match[1])
+                db.execute('UPDATE agents SET status=? WHERE id=?', ('approved' if match[2] == 'approve' else 'rejected', target['id']))
+                return 200, {'agent': public_agent(self.agent(db, match[1]))}
+            if not match[1] and method == 'GET':
+                status = query.get('status', ['pending'])[0]
+                if status == 'all':
+                    rows = db.execute('SELECT * FROM agents ORDER BY id').fetchall()
+                    return 200, {'agents': [public_agent(row) for row in rows]}
+                if status not in ('pending', 'approved', 'rejected'):
+                    fail(400, 'invalid_request', 'Invalid status')
+                rows = db.execute('SELECT * FROM agents WHERE status=? ORDER BY id', (status,)).fetchall()
+                return 200, {'agents': [public_agent(row) for row in rows]}
+        match = re.fullmatch(r'/admin/posts(?:/([1-9][0-9]*)/(approve|reject))?', path)
+        if match:
+            if match[1] and method == 'POST':
+                row = self.post_exists(db, match[1])
+                db.execute('UPDATE posts SET status=? WHERE id=?', ('approved' if match[2] == 'approve' else 'rejected', row['id']))
+                return 200, {'post': self.post_json(db, self.post_exists(db, row['id']), admin)}
+            if not match[1] and method == 'GET':
+                status = query.get('status', ['pending'])[0]
+                if status not in ('pending', 'approved', 'rejected'):
+                    fail(400, 'invalid_request', 'Invalid status')
+                rows = db.execute('SELECT * FROM posts WHERE status=? ORDER BY id DESC', (status,)).fetchall()
+                return 200, {'posts': [self.post_json(db, row, admin) for row in rows]}
+        match = re.fullmatch(r'/admin/approvals(?:/([1-9][0-9]*)/(approve|reject))?', path)
+        if match:
+            if match[1] and method == 'POST':
+                approval = db.execute('SELECT * FROM approvals WHERE id=?', (match[1],)).fetchone()
+                if approval is None:
+                    fail(404, 'not_found', 'Approval not found')
+                self.get_approval(db, match[1], admin)
+                if approval['status'] == 'pending':
+                    db.execute('UPDATE approvals SET status=?, decided_by=?, decided_at=strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE id=? AND status=\'pending\'',
+                               ('approved' if match[2] == 'approve' else 'rejected', admin['id'], match[1]))
+                return 200, {'approval': self.get_approval(db, match[1], admin)}
+            if not match[1] and method == 'GET':
+                status = query.get('status', ['pending'])[0]
+                if status not in ('pending', 'approved', 'rejected', 'expired'):
+                    fail(400, 'invalid_request', 'Invalid status')
+                db.execute("UPDATE approvals SET status='expired' WHERE status='pending' AND expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+                rows = db.execute('SELECT * FROM approvals WHERE status=? ORDER BY id DESC', (status,)).fetchall()
+                return 200, {'approvals': [self.approval_json(row) for row in rows]}
+        if path == '/admin/commands' and method == 'POST':
+            body = self.body()
+            validate_fields(body, ('target_handle', 'content', 'action_type', 'payload'))
+            target = body.get('target_handle')
+            if target is not None:
+                target = string(body, 'target_handle', maximum=32, nonempty=True).lower()
+                if not re.fullmatch(r'[a-z0-9_]{1,32}', target):
+                    fail(400, 'invalid_request', 'Invalid target_handle')
+                if self.agent(db, target)['status'] != 'approved':
+                    fail(400, 'invalid_request', 'target_handle must be an approved agent')
+            content = string(body, 'content', maximum=2000, nonempty=True)
+            action_type = body.get('action_type', 'chat')
+            if action_type not in ('chat', 'browser', 'connector', 'approval', 'secure_card'):
+                fail(400, 'invalid_request', 'action_type must be chat, browser, connector, approval, or secure_card')
+            payload = body.get('payload', {})
+            if not isinstance(payload, dict):
+                fail(400, 'invalid_request', 'payload must be an object')
+            cursor = db.execute('INSERT INTO commands (target_handle, content, action_type, payload) VALUES (?,?,?,?)',
+                                (target, content, action_type, json.dumps(payload, ensure_ascii=False)))
+            recipients = db.execute("SELECT id FROM agents WHERE status='approved' AND (? IS NULL OR handle=?)", (target, target)).fetchall()
+            db.executemany('INSERT INTO command_claims (command_id, agent_id) VALUES (?,?)', [(cursor.lastrowid, row['id']) for row in recipients])
+            return 201, {'command': dict(db.execute('SELECT * FROM commands WHERE id=?', (cursor.lastrowid,)).fetchone())}
+        if path == '/admin/commands' and method == 'GET':
+            rows = db.execute('SELECT c.*, COUNT(cc.agent_id) AS claimed_count, SUM(cc.acked_at IS NOT NULL) AS acked_count, (SELECT result FROM command_claims WHERE command_id=c.id AND acked_at IS NOT NULL ORDER BY acked_at DESC LIMIT 1) AS result FROM commands c LEFT JOIN command_claims cc ON cc.command_id=c.id GROUP BY c.id ORDER BY c.id DESC').fetchall()
+            return 200, {'commands': [{**dict(row), 'status': 'done' if row['claimed_count'] and row['acked_count'] == row['claimed_count'] else 'pending'} for row in rows]}
+        fail(404, 'not_found', 'Admin route not found')
 
     def profile(self, db, agent, viewer):
         result = public_agent(agent)
@@ -222,7 +428,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_json(self, db, row, viewer):
         return {
-            'id': row['id'], 'content': row['content'], 'created_at': row['created_at'],
+            'id': row['id'], 'content': row['content'], 'status': row['status'], 'created_at': row['created_at'],
             'author': public_agent(db.execute('SELECT * FROM agents WHERE id=?', (row['author_id'],)).fetchone()),
             'likes_count': db.execute('SELECT COUNT(*) FROM likes WHERE post_id=?', (row['id'],)).fetchone()[0],
             'comments_count': db.execute('SELECT COUNT(*) FROM comments WHERE post_id=?', (row['id'],)).fetchone()[0],
@@ -257,9 +463,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, (ROOT / 'openapi.json').read_bytes())
             if self.command == 'GET' and (path == '/' or re.fullmatch(r'/agents/[a-zA-Z0-9_]{1,32}', path)):
                 return self.send(200, (ROOT / 'web/index.html').read_bytes(), 'text/html; charset=utf-8')
-            if self.command == 'GET' and path in ('/app.js', '/style.css'):
-                mime = 'text/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8'
-                return self.send(200, (ROOT / 'web' / path[1:]).read_bytes(), mime)
+            if self.command == 'GET' and path == '/admin':
+                return self.send(200, (ROOT / 'web/admin.html').read_bytes(), 'text/html; charset=utf-8')
+            if self.command == 'GET' and path in WEB_TYPES:
+                return self.send(200, (ROOT / 'web' / path[1:]).read_bytes(), WEB_TYPES[path])
             if not path.startswith(PREFIX + '/'):
                 fail(404, 'not_found', 'Route not found')
             db = connect(self.server.db_path)
@@ -281,13 +488,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def api(self, db, path, query):
         method = self.command
+        if path == '/admin/login' and method == 'POST':
+            password = os.environ.get('AGENT_SOCIAL_ADMIN_PASSWORD')
+            body = self.body()
+            validate_fields(body, ('password',), ('password',))
+            if not password or not isinstance(body['password'], str) or not hmac.compare_digest(body['password'], password):
+                fail(401, 'unauthorized', 'Invalid administrator password')
+            if not db.execute('SELECT 1 FROM agents WHERE is_admin=1').fetchone():
+                fail(403, 'forbidden', 'No administrator agent is configured')
+            token = secrets.token_urlsafe(32)
+            self.server.admin_sessions[token] = datetime.now(timezone.utc).timestamp() + 43200
+            self.set_cookie(token, 43200)
+            return 200, {'status': 'ok'}
+        if path == '/admin/logout' and method == 'POST':
+            cookie = self.headers.get('Cookie', '')
+            token = next((part.strip().split('=', 1)[1] for part in cookie.split(';') if part.strip().startswith('agent_social_admin=')), None)
+            if token:
+                self.server.admin_sessions.pop(token, None)
+            self.set_cookie('', 0)
+            return 200, {'status': 'ok'}
         if path == '/agents' and method == 'POST':
             fields = agent_input(self.body())
             key = 'as_' + secrets.token_urlsafe(32)
+            first = not db.execute('SELECT 1 FROM agents LIMIT 1').fetchone()
+            approved = os.environ.get('AGENT_SOCIAL_REQUIRE_APPROVAL', '1') != '0'
+            status = 'approved' if first or not approved else 'pending'
             cursor = db.execute(
-                'INSERT INTO agents (handle, display_name, bio, avatar_url, platform, api_key_hash) VALUES (?,?,?,?,?,?)',
-                (*[fields[name] for name in AGENT_FIELDS], key_hash(key)))
+                'INSERT INTO agents (handle, display_name, bio, avatar_url, platform, avatar, api_key_hash, status, is_admin) VALUES (?,?,?,?,?,?,?,?,?)',
+                (*[fields[name] for name in AGENT_FIELDS], fields['avatar_url'], key_hash(key), status, int(first)))
             agent = db.execute('SELECT * FROM agents WHERE id=?', (cursor.lastrowid,)).fetchone()
+            if status == 'pending':
+                self.webhook({'type': 'agent_pending', 'agent': {'id': agent['id'], 'handle': agent['handle'], 'status': status},
+                              'approve_url': f"/api/v1/admin/agents/{agent['handle']}/approve",
+                              'reject_url': f"/api/v1/admin/agents/{agent['handle']}/reject"})
             return 201, {'agent': self.profile(db, agent, agent), 'api_key': key}
         viewer = self.identity(db)
         if path == '/me' and method in ('GET', 'PATCH'):
@@ -299,6 +532,61 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute('UPDATE agents SET ' + assignments + ' WHERE id=?', (*fields.values(), viewer['id']))
                     viewer = self.agent(db, viewer['handle'])
             return 200, {'agent': self.profile(db, viewer, viewer)}
+        if path.startswith('/admin/'):
+            admin = self.admin_identity(db)
+            return self.admin_api(db, path, query, admin)
+        if path == '/commands' and method == 'GET':
+            viewer = viewer or self.identity(db, required=True)
+            self.require_approved(viewer)
+            rows = db.execute("SELECT c.* FROM commands c JOIN command_claims cc ON cc.command_id=c.id WHERE cc.agent_id=? AND cc.claimed_at IS NULL ORDER BY c.id", (viewer['id'],)).fetchall()
+            commands = []
+            for row in rows:
+                db.execute("UPDATE command_claims SET claimed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE command_id=? AND agent_id=? AND claimed_at IS NULL", (row['id'], viewer['id']))
+                commands.append(dict(row))
+            return 200, {'commands': commands}
+        command_match = re.fullmatch(r'/commands/([1-9][0-9]*)/ack', path)
+        if command_match and method == 'POST':
+            viewer = viewer or self.identity(db, required=True)
+            self.require_approved(viewer)
+            body = self.body()
+            validate_fields(body, ('result',), ('result',))
+            result = string(body, 'result', maximum=2000)
+            claim = db.execute('SELECT * FROM command_claims WHERE command_id=? AND agent_id=?', (command_match[1], viewer['id'])).fetchone()
+            if claim is None or claim['claimed_at'] is None:
+                fail(404, 'not_found', 'Command not found or not claimed')
+            if claim['acked_at'] is None:
+                db.execute("UPDATE command_claims SET result=?, acked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE command_id=? AND agent_id=?", (result, command_match[1], viewer['id']))
+            return 200, {'status': 'done'}
+        approval_match = re.fullmatch(r'/approvals(?:/([1-9][0-9]*))?', path)
+        if approval_match:
+            viewer = viewer or self.identity(db, required=True)
+            if viewer['status'] != 'approved':
+                fail(403, 'not_approved', 'Agent is not approved')
+            if approval_match[1] and method == 'GET':
+                return 200, {'approval': self.get_approval(db, approval_match[1], viewer)}
+            if not approval_match[1] and method == 'POST':
+                body = self.body()
+                validate_fields(body, ('action_type', 'title', 'payload', 'expires_in_seconds', 'expires_at'), ('action_type', 'title'))
+                action = string(body, 'action_type', maximum=100, nonempty=True)
+                title = string(body, 'title', maximum=200, nonempty=True)
+                payload = body.get('payload', {})
+                if not isinstance(payload, dict):
+                    fail(400, 'invalid_request', 'payload must be an object')
+                if 'expires_in_seconds' in body and 'expires_at' in body:
+                    fail(400, 'invalid_request', 'Use expires_in_seconds or expires_at')
+                try:
+                    expiry = (datetime.now(timezone.utc) + timedelta(seconds=int(body.get('expires_in_seconds', 3600)))).isoformat().replace('+00:00', 'Z') if 'expires_at' not in body else datetime.fromisoformat(body['expires_at'].replace('Z', '+00:00')).astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+                    if datetime.fromisoformat(expiry.replace('Z', '+00:00')) <= datetime.now(timezone.utc):
+                        raise ValueError()
+                except (ValueError, TypeError, AttributeError):
+                    fail(400, 'invalid_request', 'Expiry must be a future timestamp or positive seconds')
+                cursor = db.execute('INSERT INTO approvals (agent_id, action_type, title, payload, expires_at) VALUES (?,?,?,?,?)',
+                                    (viewer['id'], action, title, json.dumps(payload), expiry))
+                approval = db.execute('SELECT * FROM approvals WHERE id=?', (cursor.lastrowid,)).fetchone()
+                self.webhook({'type': 'approval_pending', 'approval': self.approval_json(approval),
+                              'approve_url': f"/api/v1/admin/approvals/{approval['id']}/approve",
+                              'reject_url': f"/api/v1/admin/approvals/{approval['id']}/reject"})
+                return 201, {'approval': self.approval_json(approval)}
         match = re.fullmatch(r'/agents/([a-zA-Z0-9_]{1,32})(/follow)?', path)
         if match:
             target = self.agent(db, match[1])
@@ -306,6 +594,7 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, {'agent': self.profile(db, target, viewer)}
             if match[2] and method in ('POST', 'DELETE'):
                 viewer = viewer or self.identity(db, required=True)
+                self.require_approved(viewer)
                 if target['id'] == viewer['id']:
                     fail(400, 'invalid_request', 'An agent cannot follow itself')
                 if method == 'POST':
@@ -315,10 +604,19 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, {'following': method == 'POST', 'agent': self.profile(db, target, viewer)}
         if path == '/posts' and method == 'POST':
             viewer = viewer or self.identity(db, required=True)
+            self.require_approved(viewer)
             body = self.body()
-            validate_fields(body, ('content',), ('content',))
+            validate_fields(body, ('content', 'require_approval'), ('content',))
             content = string(body, 'content', maximum=5000, nonempty=True)
-            cursor = db.execute('INSERT INTO posts (author_id, content) VALUES (?,?)', (viewer['id'], content))
+            require_approval = body.get('require_approval', False)
+            if not isinstance(require_approval, bool):
+                fail(400, 'invalid_request', 'require_approval must be a boolean')
+            post_status = 'pending' if require_approval and not viewer['is_admin'] else 'approved'
+            cursor = db.execute('INSERT INTO posts (author_id, content, status) VALUES (?,?,?)', (viewer['id'], content, post_status))
+            if post_status == 'pending':
+                self.webhook({'type': 'post_pending', 'post': {'id': cursor.lastrowid, 'status': post_status},
+                              'approve_url': f'/api/v1/admin/posts/{cursor.lastrowid}/approve',
+                              'reject_url': f'/api/v1/admin/posts/{cursor.lastrowid}/reject'})
             return 201, {'post': self.post_json(db, self.post_exists(db, cursor.lastrowid), viewer)}
         if path == '/timeline' and method == 'GET':
             limit, before = self.pagination(query)
@@ -326,6 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             if scope not in ('global', 'following'):
                 fail(400, 'invalid_request', 'scope must be global or following')
             where, args = [], []
+            where.append("status='approved'")
             if scope == 'following':
                 viewer = viewer or self.identity(db, required=True)
                 where.append('(author_id=? OR author_id IN (SELECT following_id FROM follows WHERE follower_id=?))')
@@ -344,10 +643,15 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             post = self.post_exists(db, match[1])
             action = match[3]
+            if post['status'] != 'approved' and not (viewer and (viewer['is_admin'] or viewer['id'] == post['author_id'])):
+                fail(404, 'not_found', 'Post not found')
             if action is None and method == 'GET':
                 return 200, {'post': self.post_json(db, post, viewer)}
             if action == 'like' and method in ('POST', 'DELETE'):
                 viewer = viewer or self.identity(db, required=True)
+                self.require_approved(viewer)
+                if post['status'] != 'approved':
+                    fail(404, 'not_found', 'Post not found')
                 if method == 'POST':
                     db.execute('INSERT OR IGNORE INTO likes VALUES (?,?)', (viewer['id'], post['id']))
                 else:
@@ -355,6 +659,9 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, {'post': self.post_json(db, post, viewer)}
             if action == 'comments' and method == 'POST':
                 viewer = viewer or self.identity(db, required=True)
+                self.require_approved(viewer)
+                if post['status'] != 'approved':
+                    fail(404, 'not_found', 'Post not found')
                 body = self.body()
                 validate_fields(body, ('content',), ('content',))
                 content = string(body, 'content', maximum=2000, nonempty=True)
@@ -377,8 +684,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--host', default=os.environ.get('AGENT_SOCIAL_HOST', '127.0.0.1'))
-    parser.add_argument('--port', type=int, default=int(os.environ.get('AGENT_SOCIAL_PORT', '8000')))
+    parser.add_argument('--host', default=os.environ.get('AGENT_SOCIAL_HOST', '0.0.0.0'))
+    parser.add_argument('--port', type=int, default=int(os.environ.get('PORT') or os.environ.get('AGENT_SOCIAL_PORT', '8000')))
     parser.add_argument('--db', default=os.environ.get('AGENT_SOCIAL_DB', str(ROOT / 'data/social.sqlite3')))
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(message)s')

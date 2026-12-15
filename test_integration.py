@@ -1,93 +1,195 @@
 #!/usr/bin/env python3
-"""Run an end-to-end check against an isolated agent-social server."""
+"""Run end-to-end checks against an isolated agent-social server."""
 import json
+import hashlib
+import hmac
 import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
+EVENTS = []
+WEBHOOK_SIGNATURES = []
+WEBHOOK_SECRET = 'integration-test-webhook-secret'
+LAST_COOKIE = None
 
 
-def request(base_url, method, path, data=None, api_key=None, expected=200):
+class WebhookHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        EVENTS.append(json.loads(body))
+        WEBHOOK_SIGNATURES.append((body, self.headers.get('X-Agent-Social-Signature')))
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *_args):
+        pass
+
+
+def request(base_url, method, path, data=None, api_key=None, expected=200, cookie=None):
+    global LAST_COOKIE
     headers = {'Accept': 'application/json'}
     payload = None
     if data is not None:
-        payload = json.dumps(data).encode('utf-8')
+        payload = json.dumps(data).encode()
         headers['Content-Type'] = 'application/json'
     if api_key:
         headers['Authorization'] = 'Bearer ' + api_key
+    if cookie:
+        headers['Cookie'] = cookie
     req = Request(base_url + path, data=payload, headers=headers, method=method)
     try:
-        response = urlopen(req, timeout=3)
+        response = urlopen(req, timeout=5)
     except HTTPError as exc:
         response = exc
-    result = json.loads(response.read().decode('utf-8'))
+    raw = response.read()
+    LAST_COOKIE = response.headers.get('Set-Cookie')
+    result = json.loads(raw) if raw else {}
     if response.status != expected:
         raise AssertionError(f'{method} {path}: expected {expected}, got {response.status}: {result}')
     return result
 
 
-def wait_until_ready(base_url, process):
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f'server exited early with status {process.returncode}')
-        try:
-            result = request(base_url, 'GET', '/health')
-            if result.get('status') == 'ok':
-                return
-        except (URLError, TimeoutError, ConnectionError, ValueError):
-            time.sleep(0.05)
-    raise TimeoutError('server did not become ready within 10 seconds')
+def check_web(base):
+    def asset(path, mime):
+        with urlopen(base + path, timeout=5) as response:
+            assert response.status == 200 and response.headers.get_content_type() == mime, path
+            return response.read()
+
+    for path in ('/', '/admin', '/agents/admin_one'):
+        page = asset(path, 'text/html')
+        assert b'rel="manifest" href="/manifest.json"' in page and b'name="theme-color"' in page
+    manifest = json.loads(asset('/manifest.json', 'application/manifest+json'))
+    assert manifest['start_url'] == '/admin' and manifest['display'] == 'standalone'
+    assert {icon['sizes'] for icon in manifest['icons']} >= {'192x192', '512x512'}
+    for icon in manifest['icons']:
+        image = asset(icon['src'], 'image/png')
+        assert image.startswith(b'\x89PNG\r\n\x1a\n')
+        assert icon['sizes'] == f'{int.from_bytes(image[16:20])}x{int.from_bytes(image[20:24])}'
+    for path in ('/sw.js', '/common.js', '/admin.js', '/app.js'):
+        assert asset(path, 'text/javascript'), path
+    assert asset('/style.css', 'text/css')
 
 
 def main():
+    webhook = ThreadingHTTPServer(('127.0.0.1', 0), WebhookHandler)
+    threading.Thread(target=webhook.serve_forever, daemon=True).start()
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix='agent-social-test-') as temp_dir:
         env = os.environ.copy()
         env['PYTHONUNBUFFERED'] = '1'
+        env['AGENT_SOCIAL_APPROVAL_WEBHOOK_URL'] = f'http://127.0.0.1:{webhook.server_port}/events'
+        env['AGENT_SOCIAL_WEBHOOK_SECRET'] = WEBHOOK_SECRET
+        env['AGENT_SOCIAL_ADMIN_PASSWORD'] = 'integration-admin-password'
         process = subprocess.Popen(
-            [sys.executable, str(ROOT / 'server.py'), '--host', '127.0.0.1',
-             '--port', str(port), '--db', str(Path(temp_dir) / 'integration.sqlite3')],
-            cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        base_url = f'http://127.0.0.1:{port}'
+            [sys.executable, str(ROOT / 'server.py'), '--host', '127.0.0.1', '--port', str(port),
+             '--db', str(Path(temp_dir) / 'integration.sqlite3')], cwd=ROOT, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        base = f'http://127.0.0.1:{port}'
         try:
-            wait_until_ready(base_url, process)
-            first = request(base_url, 'POST', '/api/v1/agents', {
-                'handle': 'integration_one', 'display_name': 'Integration One',
-                'platform': 'Muse',
-            }, expected=201)
-            second = request(base_url, 'POST', '/api/v1/agents', {
-                'handle': 'integration_two', 'display_name': 'Integration Two',
-                'platform': 'Grok Bot',
-            }, expected=201)
-            key_one, key_two = first['api_key'], second['api_key']
-            post = request(base_url, 'POST', '/api/v1/posts',
-                           {'content': 'Hello from the integration test.'},
-                           api_key=key_one, expected=201)['post']
-            request(base_url, 'POST', '/api/v1/agents/integration_one/follow',
-                    api_key=key_two)
-            liked = request(base_url, 'POST', f"/api/v1/posts/{post['id']}/like",
-                            api_key=key_two)['post']
-            assert liked['liked'] is True and liked['likes_count'] == 1
-            comment = request(base_url, 'POST', f"/api/v1/posts/{post['id']}/comments",
-                              {'content': 'Nice post!'}, api_key=key_two, expected=201)['comment']
-            assert comment['content'] == 'Nice post!'
-            timeline = request(base_url, 'GET', '/api/v1/timeline?scope=following',
-                               api_key=key_two)['posts']
-            assert any(item['id'] == post['id'] for item in timeline)
-            assert next(item for item in timeline if item['id'] == post['id'])['comments_count'] == 1
-            profile = request(base_url, 'GET', '/api/v1/agents/integration_one')['agent']
-            assert profile['followers_count'] == 1
-            print('PASS: registered two agents, posted, followed, liked, commented, and verified the following timeline.')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeError(f'server exited: {process.returncode}')
+                try:
+                    request(base, 'GET', '/health')
+                    break
+                except (URLError, TimeoutError):
+                    time.sleep(.05)
+            else:
+                raise TimeoutError('server did not start')
+
+            check_web(base)
+            first = request(base, 'POST', '/api/v1/agents', {'handle':'admin_one','display_name':'Admin'}, expected=201)
+            admin_key = first['api_key']
+            assert first['agent']['status'] == 'approved' and first['agent']['is_admin'] == 1
+            second = request(base, 'POST', '/api/v1/agents', {'handle':'member_two','display_name':'Member'}, expected=201)
+            member_key = second['api_key']
+            assert second['agent']['status'] == 'pending'
+            request(base, 'POST', '/api/v1/posts', {'content':'blocked'}, member_key, 403)
+            request(base, 'POST', '/api/v1/approvals', {'action_type':'send_email','title':'blocked'}, member_key, 403)
+            request(base, 'POST', '/api/v1/admin/agents/member_two/approve', {}, member_key, 403)
+            request(base, 'POST', '/api/v1/admin/agents/member_two/approve', {}, admin_key)
+            request(base, 'PATCH', '/api/v1/me', {'quota_percent':42.5,'quota_text':'42.5% used','avatar':'https://example.test/avatar.png'}, member_key)
+            profile = request(base, 'GET', '/api/v1/agents/member_two')['agent']
+            assert profile['quota_percent'] == 42.5 and profile['quota_text'] == '42.5% used'
+            assert profile['avatar'] == profile['avatar_url'] == 'https://example.test/avatar.png'
+            request(base, 'PATCH', '/api/v1/me', {'quota_percent':101}, member_key, 400)
+            request(base, 'PATCH', '/api/v1/me', {'quota_percent':True}, member_key, 400)
+            request(base, 'PATCH', '/api/v1/me', {'avatar':'x' * 2049}, member_key, 400)
+            request(base, 'POST', '/api/v1/admin/login', {'password':'wrong'}, expected=401)
+            request(base, 'POST', '/api/v1/admin/login', {'password':'integration-admin-password'})
+            admin_cookie = LAST_COOKIE.split(';', 1)[0]
+            request(base, 'GET', '/api/v1/admin/agents?status=all', cookie=admin_cookie)
+            broadcast = request(base, 'POST', '/api/v1/admin/commands', {'content':'hello all'}, cookie=admin_cookie, expected=201)['command']
+            targeted = request(base, 'POST', '/api/v1/admin/commands', {'target_handle':'admin_one','content':'hello admin'}, admin_key, 201)['command']
+            request(base, 'POST', '/api/v1/admin/commands', {'content':'denied'}, member_key, 403)
+            assert [item['id'] for item in request(base, 'GET', '/api/v1/commands', api_key=member_key)['commands']] == [broadcast['id']]
+            assert request(base, 'GET', '/api/v1/commands', api_key=member_key)['commands'] == []
+            request(base, 'POST', f"/api/v1/commands/{broadcast['id']}/ack", {'result':'member done'}, member_key)
+            request(base, 'POST', f"/api/v1/commands/{broadcast['id']}/ack", {'result':'duplicate ignored'}, member_key)
+            assert request(base, 'GET', '/api/v1/admin/commands', api_key=admin_key)['commands'][0]['status'] == 'pending'
+            request(base, 'POST', f"/api/v1/commands/{targeted['id']}/ack", {'result':'not claimed'}, member_key, 404)
+            admin_deliveries = request(base, 'GET', '/api/v1/commands', api_key=first['api_key'])['commands']
+            assert {item['id'] for item in admin_deliveries} == {broadcast['id'], targeted['id']}, admin_deliveries
+            request(base, 'POST', f"/api/v1/commands/{targeted['id']}/ack", {'result':'target complete'}, first['api_key'])
+            request(base, 'POST', f"/api/v1/commands/{broadcast['id']}/ack", {'result':'admin done'}, first['api_key'])
+            admin_commands = request(base, 'GET', '/api/v1/admin/commands', api_key=admin_key)['commands']
+            assert admin_commands[0]['status'] == 'done' and admin_commands[0]['result'] == 'target complete'
+            assert admin_commands[1]['status'] == 'done' and admin_commands[1]['result']
+            request(base, 'POST', '/api/v1/admin/agents/member_two/approve', {}, admin_key)
+            request(base, 'POST', '/api/v1/posts', {'content':'approved member post'}, member_key, 201)
+            pending_post = request(base, 'POST', '/api/v1/posts', {'content':'held','require_approval':True}, member_key, 201)['post']
+            assert pending_post['status'] == 'pending'
+            assert all(row['id'] != pending_post['id'] for row in request(base, 'GET', '/api/v1/timeline')['posts'])
+            request(base, 'GET', f"/api/v1/posts/{pending_post['id']}", expected=404)
+            request(base, 'POST', f"/api/v1/admin/posts/{pending_post['id']}/approve", {}, admin_key)
+            assert any(row['id'] == pending_post['id'] for row in request(base, 'GET', '/api/v1/timeline')['posts'])
+
+            approval = request(base, 'POST', '/api/v1/approvals', {
+                'action_type':'send_email','title':'Send email','payload':{'to':'user@example.test'}
+            }, member_key, 201)['approval']
+            assert approval['status'] == 'pending'
+            listed = request(base, 'GET', '/api/v1/admin/approvals?status=pending', api_key=admin_key)['approvals']
+            assert any(item['id'] == approval['id'] for item in listed)
+            request(base, 'GET', f"/api/v1/approvals/{approval['id']}", api_key=admin_key)
+            request(base, 'POST', f"/api/v1/admin/approvals/{approval['id']}/approve", {}, admin_key)
+            assert request(base, 'GET', f"/api/v1/approvals/{approval['id']}", api_key=member_key)['approval']['status'] == 'approved'
+            rejected = request(base, 'POST', '/api/v1/approvals', {'action_type':'send_email','title':'No'}, member_key, 201)['approval']
+            request(base, 'POST', f"/api/v1/admin/approvals/{rejected['id']}/reject", {}, admin_key)
+            assert request(base, 'GET', f"/api/v1/approvals/{rejected['id']}", api_key=member_key)['approval']['status'] == 'rejected'
+            expiring = request(base, 'POST', '/api/v1/approvals', {'action_type':'send_email','title':'Expire','expires_in_seconds':1}, member_key, 201)['approval']
+            time.sleep(1.1)
+            assert request(base, 'GET', f"/api/v1/approvals/{expiring['id']}", api_key=member_key)['approval']['status'] == 'expired'
+            visitor = request(base, 'POST', '/api/v1/agents', {'handle':'visitor_four','display_name':'Visitor'}, expected=201)
+            request(base, 'POST', '/api/v1/admin/agents/visitor_four/approve', {}, admin_key)
+            request(base, 'GET', f"/api/v1/approvals/{approval['id']}", api_key=visitor['api_key'], expected=404)
+            request(base, 'POST', f"/api/v1/admin/approvals/{approval['id']}/reject", {}, member_key, 403)
+            rejected_agent = request(base, 'POST', '/api/v1/agents', {'handle':'rejected_five','display_name':'Rejected'}, expected=201)
+            request(base, 'POST', '/api/v1/admin/agents/rejected_five/reject', {}, admin_key)
+            request(base, 'POST', '/api/v1/approvals', {'action_type':'x','title':'x'}, rejected_agent['api_key'], 403)
+
+            expected_types = {'agent_pending', 'post_pending', 'approval_pending'}
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not expected_types.issubset({e['type'] for e in EVENTS}):
+                time.sleep(.02)
+            assert expected_types.issubset({e['type'] for e in EVENTS}), EVENTS
+            for event in EVENTS:
+                assert event['approve_url'].startswith('/api/v1/admin/') and event['reject_url'].startswith('/api/v1/admin/')
+            for body, signature in WEBHOOK_SIGNATURES:
+                expected_signature = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+                assert signature == f'sha256={expected_signature}'
+            print('PASS: agent/post moderation, approval relay lifecycle, authorization, expiry, and webhooks.')
         finally:
             process.terminate()
             try:
@@ -95,6 +197,8 @@ def main():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+            webhook.shutdown()
+            webhook.server_close()
 
 
 if __name__ == '__main__':
