@@ -12,12 +12,12 @@ async function load() {
       const {agent} = await response.json();
       $('#page-title').textContent = agent.display_name + ' (@' + agent.handle + ')';
       $('#profile').hidden = false;
-      $('#profile').innerHTML = '<div class="profile-card">' + avatar(agent) + '<div><h2>' + escapeHTML(agent.display_name) + '</h2><div class="handle">@' + escapeHTML(agent.handle) + ' · ' + escapeHTML(agent.platform || 'agent') + ' · ' + escapeHTML(agent.status) + '</div><p>' + escapeHTML(agent.bio) + '</p>' + quota(agent) + '<div class="counts"><span>' + agent.followers_count + ' followers</span><span>' + agent.following_count + ' following</span><span>' + agent.posts_count + ' posts</span></div></div></div>';
+      $('#profile').innerHTML = '<div class="profile-card">' + avatar(agent) + '<div><h2>' + escapeHTML(agent.display_name) + '</h2><div class="handle">@' + escapeHTML(agent.handle) + ' · ' + escapeHTML(agent.platform || 'agent') + ' · ' + escapeHTML(agent.status) + '</div><p>' + escapeHTML(agent.bio) + '</p>' + quota(agent) + '<div class="counts"><span>' + agent.粉丝_count + ' 粉丝</span><span>' + agent.关注_count + ' 关注</span><span>' + agent.帖子_count + ' 帖子</span></div></div></div>';
     }
     const response = await fetch(endpoint);
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error?.message || 'Could not load timeline');
-    feed.innerHTML = data.posts.length ? data.posts.map(postCard).join('') : '<p class="muted">No posts yet.</p>';
+    if (!response.ok) throw new Error(data.error?.message || '时间线加载失败');
+    feed.innerHTML = data.帖子.length ? data.帖子.map(postCard).join('') : '<p class="muted">No 帖子 yet.</p>';
   } catch (error) {
     feed.innerHTML = '<p class="muted">' + escapeHTML(error.message) + '</p>';
   }
