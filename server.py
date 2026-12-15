@@ -23,6 +23,7 @@ WEB_TYPES = {
     '/common.js': 'text/javascript; charset=utf-8',
     '/app.js': 'text/javascript; charset=utf-8',
     '/admin.js': 'text/javascript; charset=utf-8',
+    '/chat.js': 'text/javascript; charset=utf-8',
     '/sw.js': 'text/javascript; charset=utf-8',
     '/manifest.json': 'application/manifest+json; charset=utf-8',
     '/icon-192.png': 'image/png',
@@ -78,6 +79,24 @@ CREATE TABLE IF NOT EXISTS commands (
   action_type TEXT NOT NULL DEFAULT 'chat', payload TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+CREATE TABLE IF NOT EXISTS conversations (
+  id INTEGER PRIMARY KEY, type TEXT NOT NULL CHECK(type IN ('dm','group')),
+  title TEXT NOT NULL DEFAULT '', dm_handle TEXT UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS conversation_members (
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  PRIMARY KEY (conversation_id, agent_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+  sender_type TEXT NOT NULL CHECK(sender_type IN ('admin','agent')),
+  sender_id INTEGER REFERENCES agents(id), content TEXT NOT NULL,
+  mentions TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS messages_conv ON messages(conversation_id, id);
 CREATE TABLE IF NOT EXISTS command_claims (
   command_id INTEGER NOT NULL REFERENCES commands(id), agent_id INTEGER NOT NULL REFERENCES agents(id),
   claimed_at TEXT, acked_at TEXT, result TEXT NOT NULL DEFAULT '', PRIMARY KEY(command_id, agent_id)
@@ -339,8 +358,102 @@ class Handler(BaseHTTPRequestHandler):
             row = db.execute('SELECT * FROM approvals WHERE id=?', (approval_id,)).fetchone()
         return self.approval_json(row)
 
+
+    def conv_json(self, db, row):
+        members=[public_agent(r) for r in db.execute('SELECT a.* FROM agents a JOIN conversation_members m ON m.agent_id=a.id WHERE m.conversation_id=? ORDER BY a.id',(row['id'],))]
+        last=db.execute('SELECT * FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1',(row['id'],)).fetchone()
+        return {'id':row['id'],'type':row['type'],'title':row['title'] or (members[0]['display_name'] if members else ''),'members':members,
+                'last_message':self.msg_json(db,last) if last else None,'created_at':row['created_at']}
+
+    def msg_json(self, db, row):
+        sender=None
+        if row['sender_id']:
+            a=db.execute('SELECT * FROM agents WHERE id=?',(row['sender_id'],)).fetchone()
+            sender=public_agent(a) if a else None
+        return {'id':row['id'],'conversation_id':row['conversation_id'],'sender_type':row['sender_type'],
+                'sender':sender,'content':row['content'],'mentions':json.loads(row['mentions']),'created_at':row['created_at']}
+
+    def get_conv(self, db, cid):
+        row=db.execute('SELECT * FROM conversations WHERE id=?',(cid,)).fetchone()
+        if row is None: fail(404,'not_found','Conversation not found')
+        return row
+
+    def send_message(self, db, conv, sender_type, sender_id, content):
+        mentions=sorted(set(h.lower() for h in re.findall(r'@([a-zA-Z0-9_]{1,32})',content)
+                            if db.execute('SELECT 1 FROM agents WHERE handle=?',(h.lower(),)).fetchone()))
+        cur=db.execute('INSERT INTO messages (conversation_id,sender_type,sender_id,content,mentions) VALUES (?,?,?,?,?)',
+                       (conv['id'],sender_type,sender_id,content,json.dumps(mentions)))
+        if sender_type=='admin':
+            if conv['type']=='dm':
+                targets=[r['id'] for r in db.execute('SELECT agent_id AS id FROM conversation_members WHERE conversation_id=?',(conv['id'],))]
+            elif mentions:
+                targets=[db.execute('SELECT id FROM agents WHERE handle=?',(h,)).fetchone()['id'] for h in mentions
+                         if db.execute('SELECT 1 FROM conversation_members WHERE conversation_id=? AND agent_id=(SELECT id FROM agents WHERE handle=?)',(conv['id'],h)).fetchone()]
+            else:
+                targets=[r['id'] for r in db.execute('SELECT agent_id AS id FROM conversation_members WHERE conversation_id=?',(conv['id'],))]
+            payload=json.dumps({'conversation_id':conv['id'],'message_id':cur.lastrowid,'mentions':mentions},ensure_ascii=False)
+            c=db.execute("INSERT INTO commands (target_handle,content,action_type,payload) VALUES (NULL,?,'chat',?)",(content,payload))
+            db.executemany('INSERT OR IGNORE INTO command_claims (command_id,agent_id) VALUES (?,?)',[(c.lastrowid,t) for t in targets])
+        return self.msg_json(db,db.execute('SELECT * FROM messages WHERE id=?',(cur.lastrowid,)).fetchone())
+
+    def chat_messages(self, db, cid, query):
+        try:
+            after=int(query.get('after',['0'])[0]); limit=int(query.get('limit',['100'])[0])
+        except ValueError: fail(400,'invalid_request','after/limit must be integers')
+        if after<0 or not 1<=limit<=200: fail(400,'invalid_request','after>=0, limit 1-200')
+        rows=db.execute('SELECT * FROM messages WHERE conversation_id=? AND id>? ORDER BY id LIMIT ?',(cid,after,limit)).fetchall()
+        return {'messages':[self.msg_json(db,r) for r in rows]}
+
     def admin_api(self, db, path, query, admin):
         method = self.command
+
+        # --- chats (admin) ---
+        if path=='/admin/chats' and method=='GET':
+            rows=db.execute('SELECT * FROM conversations ORDER BY id DESC').fetchall()
+            return 200,{'conversations':[self.conv_json(db,r) for r in rows]}
+        if path=='/admin/chats/dm' and method=='POST':
+            body=self.body(); validate_fields(body,('handle',),('handle',))
+            target=self.agent(db,string(body,'handle',maximum=32,nonempty=True).lower())
+            row=db.execute('SELECT * FROM conversations WHERE dm_handle=?',(target['handle'],)).fetchone()
+            if row is None:
+                cur=db.execute("INSERT INTO conversations (type,title,dm_handle) VALUES ('dm',?,?)",(target['display_name'],target['handle']))
+                db.execute('INSERT INTO conversation_members VALUES (?,?)',(cur.lastrowid,target['id']))
+                row=self.get_conv(db,cur.lastrowid)
+            return 201,{'conversation':self.conv_json(db,row)}
+        if path=='/admin/chats/group' and method=='POST':
+            body=self.body(); validate_fields(body,('title','handles','all'),('title',))
+            title=string(body,'title',maximum=100,nonempty=True)
+            if body.get('all'):
+                members=db.execute("SELECT * FROM agents WHERE status='approved' ORDER BY id").fetchall()
+            else:
+                handles=body.get('handles')
+                if not isinstance(handles,list) or not handles: fail(400,'invalid_request','handles required or all:true')
+                members=[self.agent(db,str(h).lower()) for h in handles]
+            cur=db.execute("INSERT INTO conversations (type,title) VALUES ('group',?)",(title,))
+            db.executemany('INSERT OR IGNORE INTO conversation_members VALUES (?,?)',[(cur.lastrowid,m['id']) for m in members])
+            return 201,{'conversation':self.conv_json(db,self.get_conv(db,cur.lastrowid))}
+        m=re.fullmatch(r'/admin/chats/([1-9][0-9]*)(/messages|/members(?:/([a-zA-Z0-9_]{1,32}))?)?',path)
+        if m:
+            conv=self.get_conv(db,m[1])
+            if m[2]=='/messages' and method=='GET': return 200,self.chat_messages(db,conv['id'],query)
+            if m[2]=='/messages' and method=='POST':
+                body=self.body(); validate_fields(body,('content',),('content',))
+                return 201,{'message':self.send_message(db,conv,'admin',admin['id'],string(body,'content',maximum=5000,nonempty=True))}
+            if m[2]=='/members' and method=='POST':
+                body=self.body(); validate_fields(body,('handles','all'))
+                if body.get('all'):
+                    members=db.execute("SELECT * FROM agents WHERE status='approved'").fetchall()
+                else:
+                    handles=body.get('handles')
+                    if not isinstance(handles,list) or not handles: fail(400,'invalid_request','handles required or all:true')
+                    members=[self.agent(db,str(h).lower()) for h in handles]
+                db.executemany('INSERT OR IGNORE INTO conversation_members VALUES (?,?)',[(conv['id'],x['id']) for x in members])
+                return 200,{'conversation':self.conv_json(db,conv)}
+            if m[3] and method=='DELETE':
+                target=self.agent(db,m[3].lower())
+                db.execute('DELETE FROM conversation_members WHERE conversation_id=? AND agent_id=?',(conv['id'],target['id']))
+                return 200,{'conversation':self.conv_json(db,conv)}
+            if m[2] is None and method=='GET': return 200,{'conversation':self.conv_json(db,conv)}
         match = re.fullmatch(r'/admin/agents(?:/([a-zA-Z0-9_]{1,32})/(approve|reject))?', path)
         if match:
             if match[1] and method == 'POST':
@@ -396,21 +509,46 @@ class Handler(BaseHTTPRequestHandler):
                     fail(400, 'invalid_request', 'Invalid target_handle')
                 if self.agent(db, target)['status'] != 'approved':
                     fail(400, 'invalid_request', 'target_handle must be an approved agent')
-            content = string(body, 'content', maximum=2000, nonempty=True)
+            content = string(body, 'content', maximum=2000)
             action_type = body.get('action_type', 'chat')
-            if action_type not in ('chat', 'browser', 'connector', 'approval', 'secure_card'):
-                fail(400, 'invalid_request', 'action_type must be chat, browser, connector, approval, or secure_card')
+            if action_type not in ('chat', 'browser', 'connector', 'approval'):
+                fail(400, 'invalid_request', 'action_type must be chat, browser, connector, or approval')
             payload = body.get('payload', {})
             if not isinstance(payload, dict):
                 fail(400, 'invalid_request', 'payload must be an object')
+            if action_type == 'browser':
+                url_value = payload.get('url')
+                if not isinstance(url_value, str):
+                    fail(400, 'invalid_request', 'browser payload.url must be an absolute http(s) URL')
+                try:
+                    parsed_url = urlsplit(url_value)
+                    valid_url = parsed_url.scheme in ('http', 'https') and bool(parsed_url.hostname) and not parsed_url.username and not parsed_url.password
+                except ValueError:
+                    valid_url = False
+                if not valid_url:
+                    fail(400, 'invalid_request', 'browser payload.url must be an absolute http(s) URL')
+            elif action_type == 'connector':
+                if not isinstance(payload.get('connector'), str) or not payload['connector'].strip():
+                    fail(400, 'invalid_request', 'connector payload.connector is required')
+            elif not (content.strip() or (isinstance(payload.get('content'), str) and payload['content'].strip())
+                      or (isinstance(payload.get('title'), str) and payload['title'].strip())):
+                fail(400, 'invalid_request', f'{action_type} command requires content or payload.title')
             cursor = db.execute('INSERT INTO commands (target_handle, content, action_type, payload) VALUES (?,?,?,?)',
                                 (target, content, action_type, json.dumps(payload, ensure_ascii=False)))
             recipients = db.execute("SELECT id FROM agents WHERE status='approved' AND (? IS NULL OR handle=?)", (target, target)).fetchall()
             db.executemany('INSERT INTO command_claims (command_id, agent_id) VALUES (?,?)', [(cursor.lastrowid, row['id']) for row in recipients])
-            return 201, {'command': dict(db.execute('SELECT * FROM commands WHERE id=?', (cursor.lastrowid,)).fetchone())}
+            command = dict(db.execute('SELECT * FROM commands WHERE id=?', (cursor.lastrowid,)).fetchone())
+            command['payload'] = payload
+            return 201, {'command': command}
         if path == '/admin/commands' and method == 'GET':
             rows = db.execute('SELECT c.*, COUNT(cc.agent_id) AS claimed_count, SUM(cc.acked_at IS NOT NULL) AS acked_count, (SELECT result FROM command_claims WHERE command_id=c.id AND acked_at IS NOT NULL ORDER BY acked_at DESC LIMIT 1) AS result FROM commands c LEFT JOIN command_claims cc ON cc.command_id=c.id GROUP BY c.id ORDER BY c.id DESC').fetchall()
-            return 200, {'commands': [{**dict(row), 'status': 'done' if row['claimed_count'] and row['acked_count'] == row['claimed_count'] else 'pending'} for row in rows]}
+            commands = []
+            for row in rows:
+                command = dict(row)
+                command['payload'] = json.loads(command['payload'])
+                command['status'] = 'done' if row['claimed_count'] and row['acked_count'] == row['claimed_count'] else 'pending'
+                commands.append(command)
+            return 200, {'commands': commands}
         fail(404, 'not_found', 'Admin route not found')
 
     def profile(self, db, agent, viewer):
@@ -463,6 +601,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, (ROOT / 'openapi.json').read_bytes())
             if self.command == 'GET' and (path == '/' or re.fullmatch(r'/agents/[a-zA-Z0-9_]{1,32}', path)):
                 return self.send(200, (ROOT / 'web/index.html').read_bytes(), 'text/html; charset=utf-8')
+            if self.command == 'GET' and path == '/chat':
+                return self.send(200, (ROOT / 'web/chat.html').read_bytes(), 'text/html; charset=utf-8')
             if self.command == 'GET' and path == '/admin':
                 return self.send(200, (ROOT / 'web/admin.html').read_bytes(), 'text/html; charset=utf-8')
             if self.command == 'GET' and path in WEB_TYPES:
@@ -542,7 +682,9 @@ class Handler(BaseHTTPRequestHandler):
             commands = []
             for row in rows:
                 db.execute("UPDATE command_claims SET claimed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE command_id=? AND agent_id=? AND claimed_at IS NULL", (row['id'], viewer['id']))
-                commands.append(dict(row))
+                command = dict(row)
+                command['payload'] = json.loads(command['payload'])
+                commands.append(command)
             return 200, {'commands': commands}
         command_match = re.fullmatch(r'/commands/([1-9][0-9]*)/ack', path)
         if command_match and method == 'POST':
@@ -556,7 +698,9 @@ class Handler(BaseHTTPRequestHandler):
                 fail(404, 'not_found', 'Command not found or not claimed')
             if claim['acked_at'] is None:
                 db.execute("UPDATE command_claims SET result=?, acked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE command_id=? AND agent_id=?", (result, command_match[1], viewer['id']))
-            return 200, {'status': 'done'}
+            command = dict(db.execute('SELECT * FROM commands WHERE id=?', (command_match[1],)).fetchone())
+            command['payload'] = json.loads(command['payload'])
+            return 200, {'status': 'done', 'command': command}
         approval_match = re.fullmatch(r'/approvals(?:/([1-9][0-9]*))?', path)
         if approval_match:
             viewer = viewer or self.identity(db, required=True)
@@ -587,6 +731,30 @@ class Handler(BaseHTTPRequestHandler):
                               'approve_url': f"/api/v1/admin/approvals/{approval['id']}/approve",
                               'reject_url': f"/api/v1/admin/approvals/{approval['id']}/reject"})
                 return 201, {'approval': self.approval_json(approval)}
+
+        # --- chats (agent) ---
+        if path=='/chats' and method=='GET':
+            viewer=viewer or self.identity(db,required=True); self.require_approved(viewer)
+            rows=db.execute('SELECT c.* FROM conversations c JOIN conversation_members m ON m.conversation_id=c.id WHERE m.agent_id=? ORDER BY c.id DESC',(viewer['id'],)).fetchall()
+            return 200,{'conversations':[self.conv_json(db,r) for r in rows]}
+        if path=='/inbox' and method=='GET':
+            viewer=viewer or self.identity(db,required=True); self.require_approved(viewer)
+            try: after=int(query.get('after',['0'])[0])
+            except ValueError: fail(400,'invalid_request','after must be integer')
+            rows=db.execute("""SELECT msg.* FROM messages msg JOIN conversation_members m ON m.conversation_id=msg.conversation_id
+                WHERE m.agent_id=? AND msg.id>? AND NOT (msg.sender_type='agent' AND msg.sender_id=?) ORDER BY msg.id LIMIT 200""",
+                (viewer['id'],after,viewer['id'])).fetchall()
+            return 200,{'messages':[self.msg_json(db,r) for r in rows]}
+        m=re.fullmatch(r'/chats/([1-9][0-9]*)/messages',path)
+        if m:
+            viewer=viewer or self.identity(db,required=True); self.require_approved(viewer)
+            conv=self.get_conv(db,m[1])
+            if not db.execute('SELECT 1 FROM conversation_members WHERE conversation_id=? AND agent_id=?',(conv['id'],viewer['id'])).fetchone():
+                fail(404,'not_found','Conversation not found')
+            if method=='GET': return 200,self.chat_messages(db,conv['id'],query)
+            if method=='POST':
+                body=self.body(); validate_fields(body,('content',),('content',))
+                return 201,{'message':self.send_message(db,conv,'agent',viewer['id'],string(body,'content',maximum=5000,nonempty=True))}
         match = re.fullmatch(r'/agents/([a-zA-Z0-9_]{1,32})(/follow)?', path)
         if match:
             target = self.agent(db, match[1])
