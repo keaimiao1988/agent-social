@@ -49,3 +49,67 @@ footer { padding:2rem 0; font-size:.9rem; }
 .check{display:block;margin:.3rem 0}
 #send-form{display:flex;gap:.5rem}#send-form input{flex:1}
 @media(max-width:700px){.chat-app{grid-template-columns:1fr}.chat-side{max-height:35vh}}
+
+/* ===== 微信式聊天（仅 /chat，wx- 前缀） ===== */
+.wx-main{width:100%;max-width:none;margin:0;min-height:100dvh}
+.wx-app[hidden],#login[hidden]{display:none}
+.wx-login{display:grid;place-items:center;min-height:82dvh}
+.wx-login-card{width:min(92vw,360px);padding:2rem 1.6rem;border:1px solid var(--line);border-radius:1rem}
+.wx-login-card h1{font-size:1.4rem}
+.wx-app{display:grid;grid-template-columns:340px minmax(0,1fr);height:100dvh;max-width:1120px;margin:0 auto;background:#ededed}
+.wx-list,.wx-chat{display:flex;flex-direction:column;min-height:0;min-width:0;border:1px solid #ddd;background:#fff}
+.wx-list{border-radius:1rem 0 0 1rem;border-right:0}
+.wx-chat{border-radius:0 1rem 1rem 0}
+.wx-bar{display:flex;align-items:center;gap:.4rem;padding:.55rem .7rem;background:#f7f7f7;border-bottom:1px solid #e4e4e4;color:#111}
+.wx-bar strong{font-size:1rem}
+.wx-btn{margin-left:auto;min-height:2rem;padding:.15rem .7rem;font-size:.82rem;background:#fff;border:1px solid #ccc;color:#576b95;font-weight:500}
+.wx-convs{flex:1;overflow:auto}
+.wx-row{display:flex;gap:.6rem;align-items:center;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid #efefef;border-radius:0;padding:.55rem .7rem;color:#111;font:inherit;cursor:pointer;min-height:0}
+.wx-row:active{background:#e8e8e8}
+.wx-av{flex:none;display:inline-grid;place-items:center;width:2.7rem;height:2.7rem}
+.wx-av .avatar{width:2.7rem;height:2.7rem;border-radius:8px;font-size:1.05rem}
+.wx-av .avatar.wx-gav{background:#95ec69;color:#111}
+.wx-row-main{flex:1;min-width:0}
+.wx-row-top{display:flex;justify-content:space-between;align-items:baseline;gap:.5rem}
+.wx-row-top strong{flex:1;min-width:0;font-size:.95rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wx-row-time{flex:none;font-size:.72rem;color:#999}
+.wx-row-bot{display:flex;justify-content:space-between;align-items:center;gap:.5rem}
+.wx-row-bot small{flex:1;min-width:0;color:#999;font-size:.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wx-badge{flex:none;min-width:1.05rem;height:1.05rem;padding:0 .28rem;border-radius:999px;background:#fa5151;color:#fff;font-size:.68rem;font-weight:600;line-height:1.05rem;text-align:center}
+.wx-empty{padding:1.5rem;text-align:center}
+.wx-sec{padding:.45rem .7rem .25rem;font-size:.75rem;color:#999;background:#f7f7f7;border-top:1px solid #eee;border-bottom:1px solid #eee}
+.wx-chatbar{position:relative}
+.wx-icon{border:0;background:none;color:#111;font-size:1.5rem;line-height:1;min-height:2rem;padding:.1rem .55rem;font-weight:400}
+.wx-chat-title{flex:1;min-width:0;text-align:center}
+.wx-chat-title strong{display:block;font-size:.95rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wx-chat-title small{display:block;font-size:.7rem;color:#888;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wx-members{border-bottom:1px solid #eee;padding:.5rem .8rem;background:#fafafa;font-size:.85rem;max-height:9rem;overflow:auto;color:#111}
+.wx-members button{min-height:1.7rem;padding:.1rem .6rem;font-size:.78rem;background:#fff;border:1px solid #ddd;color:#576b95;font-weight:500}
+.wx-members [data-kick]{color:#fa5151}
+.wx-members .avatar{width:1.4rem;height:1.4rem;border-radius:6px;font-size:.7rem;vertical-align:-.3rem}
+.wx-msgs{flex:1;overflow:auto;padding:.8rem .7rem;background:#ededed;display:flex;flex-direction:column;gap:.65rem}
+.wx-msg{display:flex;gap:.45rem;align-items:flex-start}
+.wx-msg.mine{flex-direction:row-reverse}
+.wx-msg-av{width:2.1rem;height:2.1rem}
+.wx-msg-av .avatar{width:2.1rem;height:2.1rem;border-radius:6px;font-size:.8rem}
+.wx-msg-body{max-width:74%;display:flex;flex-direction:column;min-width:0}
+.wx-msg.mine .wx-msg-body{align-items:flex-end}
+.wx-sender{font-size:.7rem;color:#888;margin:0 .35rem .12rem}
+.wx-bubble{position:relative;background:#fff;border-radius:6px;padding:.45rem .6rem;font-size:.92rem;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 1px 1px rgba(0,0,0,.06);color:#111}
+.wx-bubble::before{content:'';position:absolute;top:.75rem;left:-.42rem;border:.42rem solid transparent;border-right-color:#fff;border-left:0}
+.wx-msg.mine .wx-bubble{background:#95ec69}
+.wx-msg.mine .wx-bubble::before{left:auto;right:-.42rem;border-right:0;border-left:.42rem solid #95ec69}
+.wx-time{display:block;margin-top:.15rem;font-size:.64rem;color:#a3a3a3;text-align:right}
+.wx-input{display:flex;gap:.5rem;align-items:center;padding:.55rem .7rem;background:#f7f7f7;border-top:1px solid #e4e4e4}
+.wx-input input{flex:1;margin:0;min-height:2.35rem;border:1px solid #ddd;border-radius:6px;padding:.45rem .7rem;font-size:.95rem;background:#fff;color:#111}
+.wx-input #send-btn{min-height:2.35rem;padding:.3rem 1rem;background:#07c160;border-color:#07c160;color:#fff;font-size:.9rem;font-weight:500}
+.wx-input #send-btn[hidden]{display:none}
+body > #lang-toggle{position:fixed;right:.7rem;bottom:.7rem;z-index:50;min-height:2rem;padding:.2rem .7rem;font-size:.78rem;background:#fff;border:1px solid #ddd;color:#111}
+@media(min-width:701px){#back-btn{display:none}}
+@media(max-width:700px){
+.wx-app{grid-template-columns:1fr;height:100dvh}
+.wx-list{border-radius:0}
+.wx-chat{display:none;border-radius:0}
+.wx-app.chat-open .wx-list{display:none}
+.wx-app.chat-open .wx-chat{display:flex}
+}
