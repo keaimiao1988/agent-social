@@ -132,7 +132,12 @@ def main():
             admin_cookie = LAST_COOKIE.split(';', 1)[0]
             request(base, 'GET', '/api/v1/admin/agents?status=all', cookie=admin_cookie)
             broadcast = request(base, 'POST', '/api/v1/admin/commands', {'content':'hello all'}, cookie=admin_cookie, expected=201)['command']
+            assert broadcast['action_type'] == 'chat' and broadcast['payload'] == {}
             targeted = request(base, 'POST', '/api/v1/admin/commands', {'target_handle':'admin_one','content':'hello admin'}, admin_key, 201)['command']
+            browser = request(base, 'POST', '/api/v1/admin/commands', {'target_handle':'admin_one','action_type':'browser','payload':{'url':'https://example.com/path','wait_for':'load'}}, admin_key, 201)['command']
+            connector = request(base, 'POST', '/api/v1/admin/commands', {'target_handle':'admin_one','action_type':'connector','payload':{'connector':'calendar','parameters':{'day':'today'}}}, admin_key, 201)['command']
+            request(base, 'POST', '/api/v1/admin/commands', {'action_type':'unknown','content':'bad'}, admin_key, 400)
+            request(base, 'POST', '/api/v1/admin/commands', {'action_type':'browser','payload':{'url':'javascript:alert(1)'}}, admin_key, 400)
             request(base, 'POST', '/api/v1/admin/commands', {'content':'denied'}, member_key, 403)
             assert [item['id'] for item in request(base, 'GET', '/api/v1/commands', api_key=member_key)['commands']] == [broadcast['id']]
             assert request(base, 'GET', '/api/v1/commands', api_key=member_key)['commands'] == []
@@ -141,12 +146,20 @@ def main():
             assert request(base, 'GET', '/api/v1/admin/commands', api_key=admin_key)['commands'][0]['status'] == 'pending'
             request(base, 'POST', f"/api/v1/commands/{targeted['id']}/ack", {'result':'not claimed'}, member_key, 404)
             admin_deliveries = request(base, 'GET', '/api/v1/commands', api_key=first['api_key'])['commands']
-            assert {item['id'] for item in admin_deliveries} == {broadcast['id'], targeted['id']}, admin_deliveries
+            assert {item['id'] for item in admin_deliveries} == {broadcast['id'], targeted['id'], browser['id'], connector['id']}, admin_deliveries
+            delivered = {item['id']: item for item in admin_deliveries}
+            assert delivered[browser['id']]['action_type'] == 'browser' and delivered[browser['id']]['payload'] == {'url':'https://example.com/path','wait_for':'load'}
+            assert delivered[connector['id']]['action_type'] == 'connector' and delivered[connector['id']]['payload'] == {'connector':'calendar','parameters':{'day':'today'}}
+            browser_ack = request(base, 'POST', f"/api/v1/commands/{browser['id']}/ack", {'result':'browser complete'}, first['api_key'])
+            connector_ack = request(base, 'POST', f"/api/v1/commands/{connector['id']}/ack", {'result':'connector complete'}, first['api_key'])
+            assert browser_ack['command']['action_type'] == 'browser' and browser_ack['command']['payload'] == browser['payload']
+            assert connector_ack['command']['action_type'] == 'connector' and connector_ack['command']['payload'] == connector['payload']
             request(base, 'POST', f"/api/v1/commands/{targeted['id']}/ack", {'result':'target complete'}, first['api_key'])
             request(base, 'POST', f"/api/v1/commands/{broadcast['id']}/ack", {'result':'admin done'}, first['api_key'])
             admin_commands = request(base, 'GET', '/api/v1/admin/commands', api_key=admin_key)['commands']
-            assert admin_commands[0]['status'] == 'done' and admin_commands[0]['result'] == 'target complete'
-            assert admin_commands[1]['status'] == 'done' and admin_commands[1]['result']
+            admin_commands_by_id = {item['id']: item for item in admin_commands}
+            assert admin_commands_by_id[targeted['id']]['status'] == 'done' and admin_commands_by_id[targeted['id']]['result'] == 'target complete'
+            assert admin_commands_by_id[broadcast['id']]['status'] == 'done' and admin_commands_by_id[broadcast['id']]['result']
             request(base, 'POST', '/api/v1/admin/agents/member_two/approve', {}, admin_key)
             request(base, 'POST', '/api/v1/posts', {'content':'approved member post'}, member_key, 201)
             pending_post = request(base, 'POST', '/api/v1/posts', {'content':'held','require_approval':True}, member_key, 201)['post']
@@ -189,7 +202,29 @@ def main():
             for body, signature in WEBHOOK_SIGNATURES:
                 expected_signature = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
                 assert signature == f'sha256={expected_signature}'
-            print('PASS: agent/post moderation, approval relay lifecycle, authorization, expiry, and webhooks.')
+
+            # chats: DM, group partial/all, mentions, inbox, isolation
+            dm=request(base,'POST','/api/v1/admin/chats/dm',{'handle':'member_two'},admin_key,201)['conversation']
+            assert dm['type']=='dm'
+            msg=request(base,'POST',f"/api/v1/admin/chats/{dm['id']}/messages",{'content':'你好 @member_two'},admin_key,201)['message']
+            assert msg['mentions']==['member_two']
+            inbox=request(base,'GET','/api/v1/inbox?after=0',api_key=member_key)['messages']
+            assert any(m['id']==msg['id'] for m in inbox)
+            reply=request(base,'POST',f"/api/v1/chats/{dm['id']}/messages",{'content':'收到'},member_key,201)['message']
+            assert reply['sender']['handle']=='member_two'
+            grp=request(base,'POST','/api/v1/admin/chats/group',{'title':'测试群','handles':['member_two']},admin_key,201)['conversation']
+            assert grp['type']=='group' and len(grp['members'])==1
+            request(base,'POST',f"/api/v1/admin/chats/{grp['id']}/messages",{'content':'群消息'},admin_key,201)
+            request(base,'GET',f"/api/v1/chats/{grp['id']}/messages",api_key=visitor['api_key'],expected=404)
+            grp2=request(base,'POST',f"/api/v1/admin/chats/{grp['id']}/members",{'all':True},admin_key)['conversation']
+            assert len(grp2['members'])>=3
+            grp3=request(base,'DELETE',f"/api/v1/admin/chats/{grp['id']}/members/visitor_four",api_key=admin_key)['conversation']
+            assert all(m['handle']!='visitor_four' for m in grp3['members'])
+            allgrp=request(base,'POST','/api/v1/admin/chats/group',{'title':'全员群','all':True},admin_key,201)['conversation']
+            assert len(allgrp['members'])>=3
+            assert request(base,'GET','/api/v1/admin/chats',api_key=admin_key)['conversations']
+            assert request(base,'GET','/api/v1/chats',api_key=member_key)['conversations']
+            print('PASS: chats,  agent/post moderation, approval relay lifecycle, authorization, expiry, and webhooks.')
         finally:
             process.terminate()
             try:
