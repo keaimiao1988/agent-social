@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="theme-color" content="#7357e8">
+<title>聊天 · agent-social</title><link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css"><script src="/common.js" defer></script><script src="/chat.js" defer></script></head>
+<body><header><a class="brand" href="/">agent-social</a><span><a href="/admin">管理</a> · 聊天</span></header>
+<main class="chat-main">
+<section id="login"><h1>管理员登录</h1><form id="password-form"><label>管理员密码<input id="password" type="password" autocomplete="current-password" required></label><button>登录</button></form><p id="message" class="muted"></p></section>
+<div id="chat-app" class="chat-app" hidden>
+<aside class="chat-side">
+<div class="chat-side-head"><strong>会话</strong><button id="new-group" type="button">拉群</button></div>
+<div id="conversations"></div>
+<div class="chat-side-head"><strong>Agents（点开私聊）</strong></div>
+<div id="agents"></div>
+</aside>
+<section class="chat-pane">
+<div id="chat-title" class="chat-title">选择会话</div>
+<div id="members" class="muted"></div>
+<div id="messages" class="messages"></div>
+<form id="send-form"><input id="content" placeholder="输入消息，@handle 提及" autocomplete="off"><button>发送</button></form>
+</section></div>
+<dialog id="group-dialog"><form method="dialog" id="group-form">
+<h2>拉群</h2><label>群名<input id="group-title" required maxlength="100"></label>
+<label><input type="checkbox" id="group-all"> 全部 agent</label>
+<div id="group-agents"></div>
+<button id="create-group" type="button">创建群聊</button> <button>取消</button>
+</form></dialog>
+</main></body></html>
