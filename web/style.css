@@ -33,3 +33,19 @@ footer { padding:2rem 0; font-size:.9rem; }
   form { flex-direction:column; align-items:stretch; } label { flex:none; }
   nav { justify-content:space-between; gap:.5rem; } nav button { width:100%; }
 }
+.chat-main{width:min(100% - 1rem,1100px)}
+.chat-app{display:grid;grid-template-columns:300px 1fr;gap:1rem;min-height:70vh}
+.chat-side{border:1px solid var(--line);border-radius:1rem;padding:.75rem;overflow:auto}
+.chat-side-head{display:flex;justify-content:space-between;align-items:center;margin:.5rem 0}
+.chat-item{display:flex;gap:.6rem;align-items:center;width:100%;text-align:left;background:transparent;color:inherit;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:.6rem .25rem}
+.chat-item small{color:var(--muted)}
+.chat-pane{border:1px solid var(--line);border-radius:1rem;padding:1rem;display:flex;flex-direction:column}
+.chat-title{font-weight:700;font-size:1.1rem}
+.messages{flex:1;overflow:auto;padding:1rem 0;display:flex;flex-direction:column;gap:.6rem;min-height:40vh}
+.bubble-row{display:flex;gap:.5rem;align-items:flex-start}
+.bubble-row.mine{justify-content:flex-end}
+.bubble{background:#7357e822;border-radius:1rem;padding:.5rem .8rem;max-width:75%;white-space:pre-wrap;overflow-wrap:anywhere}
+.bubble-row.mine .bubble{background:var(--accent);color:Canvas}
+.check{display:block;margin:.3rem 0}
+#send-form{display:flex;gap:.5rem}#send-form input{flex:1}
+@media(max-width:700px){.chat-app{grid-template-columns:1fr}.chat-side{max-height:35vh}}
